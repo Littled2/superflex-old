@@ -62,8 +62,3 @@ runs:
   - {name: e4_current_s1, group: E4, base: default, flags: ["--seed", "1"]}
   - {name: e4_current_s2, group: E4, base: default, flags: ["--seed", "2"]}
 
-  # ---- E5: larger steps between fitted frames ---------------------------------------
-  - {name: e5_best_stride2,    group: E5, base: best_e3, flags: ["--stride", "2"]}
-  - {name: e5_best_stride5,    group: E5, base: best_e3, flags: ["--stride", "5"]}
-  - {name: e5_current_stride2, group: E5, base: default, flags: ["--stride", "2"]}
-  - {name: e5_current_stride5, group: E5, base: default, flags: ["--stride", "5"]}
