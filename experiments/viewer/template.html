@@ -357,6 +357,7 @@ tr[data-run]:hover td { background: color-mix(in srgb, var(--ink) 5%, transparen
     requestAnimationFrame(loop);
   }
 
+  $('frame').max = F - 1;
   resize(); applyView();
   await Promise.all([setRun(panes[0], DEFAULT_A && meta.runs[DEFAULT_A] ? DEFAULT_A : names[0]),
                      setRun(panes[1], DEFAULT_B && meta.runs[DEFAULT_B] ? DEFAULT_B : names[Math.min(1, names.length - 1)])]);
