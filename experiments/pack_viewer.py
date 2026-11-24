@@ -46,6 +46,7 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--res", type=int, default=20)
     ap.add_argument("--stride", type=int, default=1, help="keep every n-th frame (keeps long sequences small)")
+    ap.add_argument("--chunk-mb", type=float, default=0, help="split the GT mesh into files of about this size (0 = one file)")
     ap.add_argument("--runs", nargs="*", default=None, help="default: every run with metrics.json")
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
@@ -71,11 +72,22 @@ def main():
 
     faces = anime.faces.astype("<u2")
     assert len(gt[0]) < 65536
-    blob = faces.tobytes() + b"".join(q(v).tobytes() for v in gt)
-    open(f"{a.out}/mesh.b64.txt", "w").write(base64.b64encode(blob).decode())
+    chunks = None
+    if a.chunk_mb > 0:  # hosts that cap file size: faces in one file, vertices split by frame range
+        open(f"{a.out}/mesh_faces.b64.txt", "w").write(base64.b64encode(faces.tobytes()).decode())
+        per = max(1, int(a.chunk_mb * 1e6 * 3 / 4 // (len(gt[0]) * 6)))  # frames per chunk after base64
+        chunks = []
+        for i, first in enumerate(range(0, len(gt), per)):
+            part = gt[first:first + per]
+            fn = f"mesh_{i:02d}.b64.txt"
+            open(f"{a.out}/{fn}", "w").write(base64.b64encode(b"".join(q(v).tobytes() for v in part)).decode())
+            chunks.append({"file": fn, "first": first, "count": len(part)})
+    else:
+        blob = faces.tobytes() + b"".join(q(v).tobytes() for v in gt)
+        open(f"{a.out}/mesh.b64.txt", "w").write(base64.b64encode(blob).decode())
 
     meta = {"n_frames": nf, "frame_ids": sel, "center": ctr.tolist(), "half": half, "res": N,
-            "mesh": {"nv": int(len(gt[0])), "nf": int(len(faces))},
+            "mesh": {"nv": int(len(gt[0])), "nf": int(len(faces)), **({"faces_file": "mesh_faces.b64.txt", "chunks": chunks} if chunks else {})},
             "template_faces": template_faces(N).reshape(-1).tolist(), "runs": {}}
     for r in runs:
         m = json.load(open(f"{a.root}/{r}/metrics.json"))

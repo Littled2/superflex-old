@@ -156,7 +156,9 @@ tr[data-run]:hover td { background: color-mix(in srgb, var(--ink) 5%, transparen
 
   let meta, meshBuf;
   try {
-    [meta, meshBuf] = await Promise.all([fetch('meta.json').then(r => r.json()), fetch('mesh.b64.txt').then(r => r.text()).then(b64)]);
+    meta = await fetch('meta.json').then(r => r.json());
+    const mfiles = meta.mesh.chunks ? [meta.mesh.faces_file].concat(meta.mesh.chunks.map(c => c.file)) : ['mesh.b64.txt'];
+    meshBuf = await Promise.all(mfiles.map(f => fetch(f).then(r => r.text()).then(b64)));
   } catch (e) {
     document.querySelectorAll('.loading').forEach(el => el.textContent = 'Could not load the animation data. Reload the page to try again.');
     return;
@@ -165,9 +167,16 @@ tr[data-run]:hover td { background: color-mix(in srgb, var(--ink) 5%, transparen
   const TF = new Uint32Array(meta.template_faces);
   const deq = (i16) => { const o = new Float32Array(i16.length); for (let i = 0; i < i16.length; i += 3) { o[i] = i16[i] * H + C[0]; o[i+1] = i16[i+1] * H + C[1]; o[i+2] = i16[i+2] * H + C[2]; } return o; };
   const nvM = meta.mesh.nv, nfM = meta.mesh.nf;
-  const meshFaces = new Uint16Array(meshBuf, 0, nfM * 3);
-  let vOff = nfM * 6; vOff += vOff % 2;
-  const meshFrame = (t) => deq(new Int16Array(meshBuf.slice(vOff + t * nvM * 6, vOff + (t + 1) * nvM * 6)));
+  let meshFaces, meshFrame;
+  if (meta.mesh.chunks) {  // faces file + several vertex files, each holding a run of frames
+    meshFaces = new Uint16Array(meshBuf[0], 0, nfM * 3);
+    meshFrame = (t) => { const c = meta.mesh.chunks.findIndex(c => t >= c.first && t < c.first + c.count);
+      const k = t - meta.mesh.chunks[c].first; return deq(new Int16Array(meshBuf[c + 1].slice(k * nvM * 6, (k + 1) * nvM * 6))); };
+  } else {
+    meshFaces = new Uint16Array(meshBuf[0], 0, nfM * 3);
+    let vOff = nfM * 6; vOff += vOff % 2;
+    meshFrame = (t) => deq(new Int16Array(meshBuf[0].slice(vOff + t * nvM * 6, vOff + (t + 1) * nvM * 6)));
+  }
 
   // ---- run data, fetched on demand ----
   const cache = {};
