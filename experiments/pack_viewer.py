@@ -45,19 +45,23 @@ def main():
     ap.add_argument("--anime", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--res", type=int, default=20)
+    ap.add_argument("--stride", type=int, default=1, help="keep every n-th frame (keeps long sequences small)")
     ap.add_argument("--runs", nargs="*", default=None, help="default: every run with metrics.json")
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
     N = a.res
     anime = read_anime(a.anime)
-    nf = anime.n_frames
-    gt = [anime.frame(t) for t in range(nf)]
+    sel = list(range(0, anime.n_frames, a.stride))
+    nf = len(sel)
+    gt = [anime.frame(t) for t in sel]
+    index = {t: k for k, t in enumerate(sel)}  # original frame id -> viewer frame index
 
     runs = a.runs or sorted(os.path.basename(os.path.dirname(m)) for m in glob.glob(f"{a.root}/*/metrics.json"))
     loaded = {}
     for r in runs:
         files = sorted(glob.glob(f"{a.root}/{r}/frame_*.npz"))
-        loaded[r] = {int(os.path.basename(f)[6:10]): prim_vertices(PredictionHandler.from_npz(f), N) for f in files}
+        loaded[r] = {index[t]: prim_vertices(PredictionHandler.from_npz(f), N) for f in files
+                     if (t := int(os.path.basename(f)[6:10])) in index}
 
     allv = np.concatenate(gt + [v for fr in loaded.values() for ps in fr.values() for _, v in ps])
     lo, hi = allv.min(0), allv.max(0)
@@ -70,7 +74,7 @@ def main():
     blob = faces.tobytes() + b"".join(q(v).tobytes() for v in gt)
     open(f"{a.out}/mesh.b64.txt", "w").write(base64.b64encode(blob).decode())
 
-    meta = {"n_frames": nf, "center": ctr.tolist(), "half": half, "res": N,
+    meta = {"n_frames": nf, "frame_ids": sel, "center": ctr.tolist(), "half": half, "res": N,
             "mesh": {"nv": int(len(gt[0])), "nf": int(len(faces))},
             "template_faces": template_faces(N).reshape(-1).tolist(), "runs": {}}
     for r in runs:
@@ -90,7 +94,7 @@ def main():
         open(f"{a.out}/run_{r}.b64.txt", "w").write(base64.b64encode(bytes(buf)).decode())
         pf = m["per_frame"]
         meta["runs"][r] = {"frames": frames, "flags": flags, "summary": m["summary"],
-                           "per_frame": {k: [pf.get(str(t), pf.get(t, {})).get(k) for t in sorted(loaded[r])]
+                           "per_frame": {k: [pf.get(str(sel[t]), pf.get(sel[t], {})).get(k) for t in sorted(loaded[r])]
                                          for k in PER_FRAME_KEYS}}
         print(f"{r}: {len(frames)} frames, {len(buf) / 1e6:.2f} MB")
     json.dump(meta, open(f"{a.out}/meta.json", "w"))
