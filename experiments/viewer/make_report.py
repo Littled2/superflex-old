@@ -21,7 +21,7 @@ LABELS = {
     "e1_intr_soft1": ("Size and shape tied (w=1)", "L2 penalty pulling scale and exponents to frame 0's values."),
     "e1_intr_soft10": ("Size and shape tied (w=10)", "L2 penalty pulling scale and exponents to frame 0's values."),
     "e1_intr_soft100": ("Size and shape tied (w=100)", "L2 penalty pulling scale and exponents to frame 0's values."),
-    "e3_base": ("Taper frozen, bend free, no regulariser", "Taper frozen at frame 0, bending free. No soft regulariser."),
+    "e3_base": ("Fixed taper, free bending, no regulariser", "Taper frozen at frame 0, bending free. No soft regulariser."),
     "e4_minus_pose": ("Combination without pose anchor", "Leave-one-out ablation."),
     "e4_minus_dtemp": ("Combination without temporal smoothness", "Leave-one-out ablation."),
     "e4_minus_dx": ("Combination without tie to frame 0", "Leave-one-out ablation."),
@@ -44,7 +44,7 @@ for n in D:
                                 ("l1d", "L1 sparse change", "L1 on change in taper/bend from the previous frame")):
             if n.startswith("e3_" + pre):
                 w = n[len("e3_" + pre):]
-                LABELS[n] = (f"{name[0].upper() + name[1:]} (w={w})", f"Taper frozen, bend free, plus {what}.")
+                LABELS[n] = (f"Fixed taper, free bending, {name} (w={w})", f"Taper frozen, bend free, plus {what}.")
 label = lambda n: LABELS.get(n, (n, ""))[0]
 GROUPS = {"e0": "Baselines", "e1": "Size and shape over time", "e2": "Deformation constraints",
           "e3": "Single regularisers", "e4": "Combination, seeds and ablation"}
