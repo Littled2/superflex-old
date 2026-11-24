@@ -151,9 +151,10 @@ class ConsistentSQOptimization(SuperQOptimization):
             m.scatter_(-1, ch.unsqueeze(-1), 1.0)
             m.scatter_(-1, (3 + 2 * ch).unsqueeze(-1), 1.0)
             m.scatter_(-1, (4 + 2 * ch).unsqueeze(-1), 1.0)
+            # Applied to raw_bending.grad after every backward() in run_stage (a tensor hook
+            # can receive None under torch.compile). Adam with an always-zero gradient makes
+            # no update, so masked entries stay put.
             self.bend_grad_mask = m
-            # Adam with an always-zero gradient makes no update, so masked entries stay put.
-            self.raw_bending.register_hook(lambda g: g * self.bend_grad_mask)
 
         # --- anchors for the soft regularisers (values at construction) ------
         self.w_pose_anchor, self.w_deform_temporal, self.w_deform_x = w_pose_anchor, w_deform_temporal, w_deform_x
@@ -298,6 +299,9 @@ def run_stage(opt: ConsistentSQOptimization, trainable, iters: int, lr_mult: dic
             print(f"[{tag}] nan loss at iter {it}, stopping stage")
             break
         loss.backward()
+        mask = getattr(opt, "bend_grad_mask", None)
+        if mask is not None and opt.raw_bending.grad is not None:
+            opt.raw_bending.grad.mul_(mask)
         adam.step()
         if loss.item() < best_loss:
             best_loss = loss.item()
