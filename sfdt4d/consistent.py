@@ -278,12 +278,17 @@ BASE_LR = {"raw_scale": 2e-2, "raw_exponents": 1e-2, "raw_tapering": 7e-3, "raw_
 
 def run_stage(opt: ConsistentSQOptimization, trainable, iters: int, lr_mult: dict = None,
               log_every: int = 0, tag: str = ""):
-    """Adam on a subset of parameters; keeps and restores the best iterate."""
+    """Adam on a subset of parameters; keeps and restores the best iterate.
+
+    Every parameter keeps requires_grad=True and the subset is chosen only by what
+    Adam is given. Toggling requires_grad between stages breaks under torch.compile:
+    the graph traced in the pose-only stage is reused in the next stage, so the
+    re-enabled parameters silently get grad=None and never move."""
     lr_mult = lr_mult or {}
     groups = []
     for name, p in opt.named_parameters():
         on = name in trainable and name not in opt.frozen
-        p.requires_grad_(on)
+        p.requires_grad_(True)
         if on:
             groups.append({"params": [p], "lr": BASE_LR.get(name, 2e-3) * lr_mult.get(name, 1.0)})
     if not groups or iters <= 0:
@@ -292,7 +297,7 @@ def run_stage(opt: ConsistentSQOptimization, trainable, iters: int, lr_mult: dic
     names = [n for n, _ in opt.named_parameters()]
     best, best_loss = None, float("inf")
     for it in range(iters):
-        adam.zero_grad()
+        opt.zero_grad(set_to_none=True)  # all parameters, incl. ones Adam does not own
         loss, logs = opt.compute_losses(opt.forward())
         loss = loss.mean()
         if torch.isnan(loss):
