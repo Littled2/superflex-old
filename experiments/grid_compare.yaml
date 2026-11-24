@@ -1,0 +1,7 @@
+# Best setting vs current method, for checking the bear result on other sequences.
+#   python experiments/run_grid.py --grid experiments/grid_compare.yaml --anime <seq.anime> --out-root <out> --gpus 1,2
+bases:
+  default: []
+runs:
+  - {name: current, group: C, base: default, flags: []}
+  - {name: best_pose10, group: C, base: default, flags: ["--taper", "freeze-x", "--bend", "full", "--w-pose-anchor", "10"]}
