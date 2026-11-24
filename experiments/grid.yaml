@@ -48,6 +48,10 @@ runs:
   - {name: e3_dx0.1,       group: E3, base: best_e2, flags: ["--w-deform-x", "0.1"]}
   - {name: e3_dx1,         group: E3, base: best_e2, flags: ["--w-deform-x", "1"]}
   - {name: e3_dx10,        group: E3, base: best_e2, flags: ["--w-deform-x", "10"]}
+  # L1 (lasso-style) on the frame-to-frame change in taper/bend: sparse deformation changes
+  - {name: e3_l1d0.1,      group: E3, base: best_e2, flags: ["--w-deform-l1", "0.1"]}
+  - {name: e3_l1d1,        group: E3, base: best_e2, flags: ["--w-deform-l1", "1"]}
+  - {name: e3_l1d10,       group: E3, base: best_e2, flags: ["--w-deform-l1", "10"]}
 
   # ---- E4: best combination, seeds -------------------------------------------------
   # Leave-one-out ablations: add one run per regulariser in best_e3 with its weight set to 0,

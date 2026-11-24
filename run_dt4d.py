@@ -70,6 +70,8 @@ def parse(argv=None):
                    help="pull taper/bend towards the previous frame's fit")
     p.add_argument("--w-deform-x", type=float, default=0.0,
                    help="pull taper/bend towards X's fit")
+    p.add_argument("--w-deform-l1", type=float, default=0.0,
+                   help="L1 penalty on the change in taper/bend from the previous frame (sparse changes)")
     p.add_argument("--iters-x", type=int, default=1000, help="refinement iterations on X")
     p.add_argument("--iters-pose", type=int, default=200, help="pose-only iterations per frame")
     p.add_argument("--iters-full", type=int, default=500, help="pose+deformation iterations per frame")
@@ -216,7 +218,7 @@ def main(argv=None):
                                        taper_mode=a.taper, bend_mode=a.bend, bend_axis=bend_axis,
                                        ref_deform=ref_deform, w_pose_anchor=a.w_pose_anchor,
                                        w_deform_temporal=a.w_deform_temporal, w_deform_x=a.w_deform_x,
-                                       device=dev)
+                                       w_deform_l1=a.w_deform_l1, device=dev)
         m0 = evaluate(opt)
         run_stage(opt, POSE, a.iters_pose, lr_mult=pose_mult, log_every=a.log_every, tag=f"{t} pose")
         run_stage(opt, POSE + DEFORM + INTRINSIC, a.iters_full, log_every=a.log_every, tag=f"{t} full")

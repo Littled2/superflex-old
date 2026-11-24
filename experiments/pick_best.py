@@ -22,7 +22,8 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 GRID = os.path.join(ROOT, "experiments", "grid.yaml")
 CONSISTENCY = [("label_stability_mean", -1), ("jitter_trans_mean", 1), ("jitter_rot_deg_mean", 1)]
-REGULARISERS = {"pose": "--w-pose-anchor", "dtemp": "--w-deform-temporal", "dx": "--w-deform-x"}
+REGULARISERS = {"pose": "--w-pose-anchor", "dtemp": "--w-deform-temporal", "dx": "--w-deform-x",
+                "l1d": "--w-deform-l1"}
 
 
 def load(root, name):

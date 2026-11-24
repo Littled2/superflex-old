@@ -91,6 +91,8 @@ class ConsistentSQOptimization(SuperQOptimization):
           w_pose_anchor      - pose stays near its initial (Procrustes-transferred) value
           w_deform_temporal  - taper/bend stay near their initial (= previous frame's) value
           w_deform_x         - taper/bend stay near X's values (ref_deform)
+          w_deform_l1        - L1 (lasso-style) on the change in taper/bend from the previous
+                               frame: most primitives keep their deformation, a few may change a lot
       * a fix for update_handler(), which does not denormalise bending curvature
     Pruning and reorient are always off: both make per-shape decisions that
     would break the slot correspondence.
@@ -101,7 +103,7 @@ class ConsistentSQOptimization(SuperQOptimization):
                  intrinsics: str = "none", w_label: float = 1.0, w_intr: float = 10.0,
                  taper_mode: str = "on", bend_mode: str = "full", bend_axis: np.ndarray = None,
                  ref_deform: dict = None, w_pose_anchor: float = 0.0, w_deform_temporal: float = 0.0,
-                 w_deform_x: float = 0.0, device: str = "cuda"):
+                 w_deform_x: float = 0.0, w_deform_l1: float = 0.0, device: str = "cuda"):
         assert surf_pts.shape == (4096, 3) and vol_pts.shape == (100_000, 3), \
             "SuperQOptimization hard-codes 100k volume + 4096 surface points"
         assert intrinsics in ("hard", "soft", "none")
@@ -155,6 +157,7 @@ class ConsistentSQOptimization(SuperQOptimization):
 
         # --- anchors for the soft regularisers (values at construction) ------
         self.w_pose_anchor, self.w_deform_temporal, self.w_deform_x = w_pose_anchor, w_deform_temporal, w_deform_x
+        self.w_deform_l1 = w_deform_l1
         with torch.no_grad():
             self.pose0 = (self.translation.detach().clone(), self.rotation().detach().clone())
             self.deform0 = {k: v.detach().clone() for k, v in self.deform_features().items()}
@@ -197,13 +200,15 @@ class ConsistentSQOptimization(SuperQOptimization):
         m = self.exist_mask.float()
         return (d * m).sum(1) / m.sum(1).clamp(min=1)
 
-    def _deform_distance(self, ref: dict) -> torch.Tensor:
+    def _deform_distance(self, ref: dict, p: int = 2) -> torch.Tensor:
+        """Mean over existing slots of sum |cur - ref|^p (p=2: ridge-style, p=1: lasso-style)."""
         cur = self.deform_features()
+        f = (lambda x: x ** 2) if p == 2 else torch.abs
         d = torch.zeros_like(self.exist_mask, dtype=torch.float32)
         if self.enable_tapering:
-            d = d + ((cur["taper"] - ref["taper"]) ** 2).sum(-1)
+            d = d + f(cur["taper"] - ref["taper"]).sum(-1)
         if self.enable_bending:
-            d = d + ((cur["bend"] - ref["bend"]) ** 2).sum((-1, -2))
+            d = d + f(cur["bend"] - ref["bend"]).sum((-1, -2))
         return self._per_slot_mean(d)
 
     def compute_losses(self, forward_out):
@@ -222,6 +227,10 @@ class ConsistentSQOptimization(SuperQOptimization):
             l_dx = self._deform_distance(self.deform_ref)
             loss = loss + self.w_deform_x * l_dx
             logs["deform_x"] = l_dx
+        if self.w_deform_l1 > 0:
+            l_l1 = self._deform_distance(self.deform0, p=1)
+            loss = loss + self.w_deform_l1 * l_l1
+            logs["deform_l1"] = l_l1
         if self.labels is not None and self.w_label > 0:
             sdf = self.surface_sdfs()
             own = sdf.gather(1, self.labels.view(1, 1, -1).expand(sdf.shape[0], 1, -1)).squeeze(1)
