@@ -41,6 +41,9 @@ def parse(argv=None):
     p.add_argument("--anime", required=True, help="path to a .anime file")
     p.add_argument("--out", required=True)
     p.add_argument("--ckpt", default="checkpoints/superflex", help="folder with ckpt.pt + config.yaml")
+    p.add_argument("--shape-ref", default=None,
+                   help="results folder of an earlier run with the same frame X (e.g. --intrinsics none): start from "
+                        "its frame X and fix size, roundness and taper to each primitive's average over its frames")
     p.add_argument("--init-npz", default=None,
                    help="skip the network: start X from item 0 of this PredictionHandler .npz")
     p.add_argument("--ref", type=int, default=0, help="reference frame X")
@@ -177,15 +180,35 @@ def main(argv=None):
     x_bend = "off" if a.bend == "off" else "full"
 
     # --- X: network prediction + normal refinement --------------------------
-    if a.init_npz:
+    shape_avg = None
+    if a.shape_ref:
+        # Nyana's average-shape reference: start from the reference run's own frame X (same
+        # primitive slots) and replace each primitive's size, roundness and taper with its
+        # average over every frame of that run.
+        from sfdt4d.metrics import frame_files
+        ff = dict(frame_files(a.shape_ref))
+        if a.ref not in ff:
+            raise FileNotFoundError(f"{a.shape_ref} has no frame {a.ref}")
+        hs = [PredictionHandler.from_npz(f) for _, f in sorted(ff.items())]
+        h0 = PredictionHandler.from_npz(ff[a.ref])
+        shape_avg = {k: np.mean([np.asarray(getattr(h, k)[0]) for h in hs], axis=0)
+                     for k in ("scale", "exponents", "tapering")}
+        print(f"shape reference: average over {len(hs)} frames of {a.shape_ref}")
+    elif a.init_npz:
         h0 = PredictionHandler.from_npz(a.init_npz)
     else:
         h0 = predict(load_model(a.ckpt, dev), surfX, dev)
     hX = single_handler(h0, 0, surfX, f"frame_{a.ref}")
+    if shape_avg is not None:
+        for k, v in shape_avg.items():
+            getattr(hX, k)[0] = v
     volX, occX = volume_points(vX, faces, seed=a.seed)
     optX = ConsistentSQOptimization(hX, surfX, volX, occX, norm, taper_mode=x_taper, bend_mode=x_bend,
                                     device=dev)
     print(f"X init: {evaluate(optX)}")
+    if shape_avg is not None:
+        # re-fit frame X with the averaged shape held fixed, as later frames will be
+        optX.frozen |= set(INTRINSIC) | {"raw_tapering"}
     run_stage(optX, POSE + DEFORM + INTRINSIC, a.iters_x, log_every=a.log_every, tag="X")
     mX = evaluate(optX)
     optX.update_handler()
