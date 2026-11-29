@@ -110,9 +110,8 @@ def main():
         table = {int(p): {int(c): int(((net == p) & (labels == c)).sum()) for c in range(k) if ((net == p) & (labels == c)).any()}
                  for p in np.unique(net)}
         summary["network_primitives_vs_motion_clusters"] = table
-        summary["network_primitives_spanning_several_clusters"] = [
-            p for p, row in table.items() if sum(n for n in row.values() if n >= 0.2 * sum(row.values())) < sum(row.values())
-            and sum(1 for n in row.values() if n >= 0.2 * sum(row.values())) > 1]
+        summary["network_primitives_spanning_several_clusters"] = [  # >= 20% of its points in each of 2+ parts
+            p for p, row in table.items() if sum(1 for n in row.values() if n >= 0.2 * sum(row.values())) > 1]
     json.dump(summary, open(os.path.join(a.out, "summary.json"), "w"), indent=2)
 
     # picture: frame 0 and the frame that moved most, three views each
