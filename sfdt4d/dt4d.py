@@ -91,19 +91,36 @@ def sample_shared_surface(verts: np.ndarray, faces: np.ndarray, n_dense: int = 1
     return SurfaceSamples(face_idx[keep], bary[keep].astype(np.float32))
 
 
-def volume_points(verts: np.ndarray, faces: np.ndarray, n: int = 100_000, seed: int = 0):
+def volume_points(verts: np.ndarray, faces: np.ndarray, n: int = 100_000, seed: int = 0, seal: int = 0):
     """Volume points + occupancy for the IoU loss, same recipe as demo_optimization.py.
 
     DT4D meshes are not always watertight; voxelise + fill is robust to that but
-    approximate (pitch = 1/100 of the padded extent)."""
+    approximate (pitch = 1/100 of the padded extent).
+
+    seal > 0 (Nyana's fix, from her dt4d_data.py): many DT4D meshes are split into
+    open pieces that .fill() cannot fill, so thicken the voxelised surface by `seal`
+    voxels to close gaps, fill the inside, then shrink back. seal=0 keeps the
+    original behaviour."""
     mesh = trimesh.Trimesh(verts, faces, process=False)
     center = mesh.bounding_box.centroid
     max_extent = float(np.max(mesh.extents))
     half = max_extent * 1.1 / 2
     rng = np.random.default_rng(seed)
     pts = rng.uniform(center - half, center + half, (n, 3)).astype(np.float32)
-    vox = mesh.voxelized(pitch=max_extent * 1.1 / 100).fill()
-    occ = vox.is_filled(pts)
+    pitch = max_extent * 1.1 / 100
+    if seal <= 0:
+        occ = mesh.voxelized(pitch=pitch).fill().is_filled(pts)
+    else:
+        from scipy import ndimage
+        surface = mesh.voxelized(pitch=pitch)
+        pad = seal + 2
+        grid = np.pad(surface.matrix, pad)
+        grid = ndimage.binary_dilation(grid, iterations=seal)
+        grid = ndimage.binary_fill_holes(grid)
+        grid = ndimage.binary_erosion(grid, iterations=seal)
+        transform = surface.transform.copy()
+        transform[:3, 3] -= pad * pitch
+        occ = trimesh.voxel.VoxelGrid(grid, transform=transform).is_filled(pts)
     return pts, occ.astype(bool)
 
 

@@ -24,6 +24,7 @@ Baselines with no slot correspondence (--independent) get fit metrics only.
 import csv
 import json
 import os
+import re
 from glob import glob
 
 import numpy as np
@@ -126,16 +127,52 @@ def _load_run(run_dir, anime_path, up, ref, seed, device):
     return anime, samples, norm, labels, ref, meta
 
 
+@torch.no_grad()
+def labels_from_frame(h: PredictionHandler, surf_pts, vol_pts, occ, norm, device) -> np.ndarray:
+    """Owner of each shared surface point = existing primitive with the lowest SDF.
+    Same rule as consistent.surface_labels(); used for runs that did not save labels.npy
+    (other methods), so stability and jitter are defined the same way for every run."""
+    taper_on = np.any(np.asarray(h.tapering) != 0)
+    bend_on = np.any(np.asarray(h.bending) != 0)
+    opt = ConsistentSQOptimization(h, surf_pts, vol_pts, occ, norm, device=device,
+                                   taper_mode="on" if taper_on else "off",
+                                   bend_mode="full" if bend_on else "off")
+    s = opt.surface_sdfs()[0]
+    s[~opt.exist_mask[0]] = float("inf")
+    return s.argmin(0).cpu().numpy()
+
+
+def frame_files(run_dir):
+    """frame_<digits>.npz in any width (ours: 4 digits, Nyana's frame-by-frame runs: 2)."""
+    out = []
+    for f in glob(os.path.join(run_dir, "frame_*.npz")):
+        m = re.fullmatch(r"frame_(\d+)\.npz", os.path.basename(f))
+        if m:
+            out.append((int(m.group(1)), f))
+    return sorted(out)
+
+
 def evaluate_run(run_dir, anime_path=None, up=None, ref=None, seed=None, device="cpu",
-                 mesh_res=100, n_gt=100_000, write=True) -> dict:
+                 mesh_res=100, n_gt=100_000, write=True, seal=0, tag="") -> dict:
+    """seal > 0 uses the sealed occupancy for the IoU (see dt4d.volume_points).
+    tag writes metrics_<tag>.json / .csv instead of metrics.json, so re-scoring never
+    overwrites a run's original metrics."""
     anime, samples, norm, labels, ref, meta = _load_run(run_dir, anime_path, up, ref, seed, device)
     faces, (nt, ns) = anime.faces, norm
     to_norm = lambda p: (p - nt) / ns
-    files = sorted(glob(os.path.join(run_dir, "frame_*.npz")))
-    if not files:
-        raise FileNotFoundError(f"no frame_XXXX.npz in {run_dir}")
-    frames = [int(os.path.basename(f)[6:10]) for f in files]
-    print(f"evaluating {run_dir}: {len(frames)} frames, labels={'yes' if labels is not None else 'no'}")
+    ff = frame_files(run_dir)
+    if not ff:
+        raise FileNotFoundError(f"no frame_<n>.npz in {run_dir}")
+    frames, files = [t for t, _ in ff], [f for _, f in ff]
+    labels_source = "labels.npy" if labels is not None else None
+    if labels is None and not meta.get("independent", False):
+        h0 = PredictionHandler.from_npz(files[frames.index(ref)] if ref in frames else files[0])
+        t0 = ref if ref in frames else frames[0]
+        v0 = anime.frame(t0)
+        vol0, occ0 = volume_points(v0, faces, seed=300_000 + t0, seal=seal)
+        labels = labels_from_frame(h0, samples.points(v0, faces), vol0, occ0, norm, device)
+        labels_source = f"derived from frame {t0}"
+    print(f"evaluating {run_dir}: {len(frames)} frames, labels: {labels_source or 'none'}, seal={seal}")
 
     per, handlers, shared = {}, {}, {}
     for t, f in zip(frames, files):
@@ -147,7 +184,7 @@ def evaluate_run(run_dir, anime_path=None, up=None, ref=None, seed=None, device=
         g_p, g_n = sample_with_normals(gt, n_gt, seed=100_000 + t)
         p_p, p_n = sample_with_normals(h.get_mesh(0, resolution=mesh_res, colors=False), n_gt, seed=200_000 + t)
         m = chamfer_fscore(to_norm(g_p), g_n, to_norm(p_p), p_n)
-        vol, occ = volume_points(v, faces, seed=300_000 + t)  # held out: fitting used seed+t
+        vol, occ = volume_points(v, faces, seed=300_000 + t, seal=seal)  # held out: fitting used seed+t
         m.update(sdf_metrics(h, pts, vol, occ, norm, labels, device))
         m["n_primitives"] = int(exist.sum())
         m["taper_abs"] = float(np.abs(h.tapering[0][exist]).mean())
@@ -184,17 +221,19 @@ def evaluate_run(run_dir, anime_path=None, up=None, ref=None, seed=None, device=
 
     summary = summarise(per, ref)
     result = {"run": os.path.abspath(run_dir), "ref": ref, "norm_scale": float(ns), "mesh_res": mesh_res,
-              "n_gt": n_gt, "summary": summary, "per_frame": {int(t): per[t] for t in order}}
+              "n_gt": n_gt, "seal": seal, "labels": labels_source, "summary": summary,
+              "per_frame": {int(t): per[t] for t in order}}
     if write:
-        with open(os.path.join(run_dir, "metrics.json"), "w") as f:
+        stem = "metrics" + (f"_{tag}" if tag else "")
+        with open(os.path.join(run_dir, stem + ".json"), "w") as f:
             json.dump(result, f, indent=2)
         keys = sorted({k for m in per.values() for k in m})
-        with open(os.path.join(run_dir, "metrics.csv"), "w", newline="") as f:
+        with open(os.path.join(run_dir, stem + ".csv"), "w", newline="") as f:
             w = csv.writer(f)
             w.writerow(["frame"] + keys)
             for t in order:
                 w.writerow([t] + [per[t].get(k, "") for k in keys])
-        print(f"  -> {os.path.join(run_dir, 'metrics.json')}")
+        print(f"  -> {os.path.join(run_dir, stem + '.json')}")
     return result
 
 
