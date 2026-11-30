@@ -36,6 +36,13 @@ PRESETS = {
 }
 
 
+
+def vol_points(a, verts, faces, t):
+    """Volume points + occupancy for frame t, Edward's recipe or Nyana's (--volume)."""
+    if a.volume == "nyana":
+        return volume_points(verts, faces, seed=a.seed, seal=3)
+    return volume_points(verts, faces, seed=a.seed + t)
+
 def parse(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--anime", required=True, help="path to a .anime file")
@@ -87,6 +94,9 @@ def parse(argv=None):
     p.add_argument("--eval-mesh-res", type=int, default=100)
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--volume", choices=["edward", "nyana"], default="edward",
+                   help="inside/outside points for the IoU loss: edward = unsealed fill, new seed per frame; "
+                        "nyana = her sealed fill (close gaps by 3 voxels, fill, shrink back), seed 0 on every frame")
     a = p.parse_args(argv)
     if a.preset:
         for k, v in PRESETS[a.preset].items():
@@ -136,7 +146,7 @@ def run_independent(a, anime, samples, norm, dev):
         v = anime.frame(t)
         pts = samples.points(v, faces)
         h = single_handler(predict(model, pts, dev), 0, pts, f"frame_{t}")
-        vol, occ = volume_points(v, faces, seed=a.seed + t)
+        vol, occ = vol_points(a, v, faces, t)
         # each frame gets its own normalisation, as stock SuperFlex would
         # per-frame constraints (single/freeze-x) need a reference, so only on/off apply here
         opt = ConsistentSQOptimization(h, pts, vol, occ, normalization_from(pts), device=dev,
@@ -202,7 +212,7 @@ def main(argv=None):
     if shape_avg is not None:
         for k, v in shape_avg.items():
             getattr(hX, k)[0] = v
-    volX, occX = volume_points(vX, faces, seed=a.seed)
+    volX, occX = vol_points(a, vX, faces, 0)
     optX = ConsistentSQOptimization(hX, surfX, volX, occX, norm, taper_mode=x_taper, bend_mode=x_bend,
                                     device=dev)
     print(f"X init: {evaluate(optX)}")
@@ -235,7 +245,7 @@ def main(argv=None):
         if a.transfer == "procrustes":
             transfer_by_procrustes(h, labels, prev_pts, ptsY)
 
-        volY, occY = volume_points(vY, faces, seed=a.seed + t)
+        volY, occY = vol_points(a, vY, faces, t)
         opt = ConsistentSQOptimization(h, ptsY, volY, occY, norm, labels=labels, ref_intrinsics=ref,
                                        intrinsics=a.intrinsics, w_label=a.w_label, w_intr=a.w_intr,
                                        taper_mode=a.taper, bend_mode=a.bend, bend_axis=bend_axis,
