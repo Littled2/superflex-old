@@ -6,13 +6,15 @@ moved onto that frame by per-primitive Procrustes and then refined.
 Frames are visited in order, each starting from the previous result, so a
 large total deformation is split into small steps.
 
-Example:
-  python run_dt4d.py --anime data/DT4D/animals/bear3EP_Agression/bear3EP_Agression.anime \
-      --target 60 --stride 5 --out results/bear_agression
+Best setting (fixed taper, free bending, pose anchor):
+  python run_dt4d.py --anime <seq.anime> --out <dir> --taper freeze-x --bend full --w-pose-anchor 10 --volume nyana
 
-Baselines:
-  --preset initial   plain warm start: no Procrustes, no label loss, free intrinsics
-  --independent      run the network + refinement on every frame separately (no correspondence)
+Combined with Nyana's average shape (needs a size/shape-free run of the same sequence first):
+  python run_dt4d.py --anime <seq.anime> --out <ref_dir> --intrinsics none --volume nyana
+  python run_dt4d.py --anime <seq.anime> --out <dir> --shape-ref <ref_dir> \\
+      --taper freeze-x --bend full --w-pose-anchor 10 --volume nyana
+
+Options used only by rejected experiments and baselines are listed in their own group in --help.
 """
 import argparse
 import json
@@ -36,72 +38,78 @@ PRESETS = {
 }
 
 
+# ------------------------------------------------------------- arguments ---
+
+def parse(argv=None):
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+
+    g = p.add_argument_group("input and output").add_argument
+    g("--anime", required=True, help="path to a .anime file")
+    g("--out", required=True)
+    g("--ckpt", default="checkpoints/superflex", help="folder with ckpt.pt + config.yaml")
+    g("--up", choices=["y", "z"], default="y", help="up axis of the .anime data")
+    g("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    g("--seed", type=int, default=0)
+    g("--mesh-res", type=int, default=40, help="resolution of the exported primitive meshes")
+    g("--log-every", type=int, default=0)
+    g("--eval", action="store_true", help="score the run with sfdt4d.metrics when done")
+    g("--eval-mesh-res", type=int, default=100)
+
+    g = p.add_argument_group("frames").add_argument
+    g("--ref", type=int, default=0, help="reference frame X")
+    g("--target", type=int, default=-1, help="last frame to fit (-1 = last)")
+    g("--stride", type=int, default=1, help="frame step between fits")
+    g("--frames", default=None, help="explicit comma list, fitted in this order (overrides --target/--stride)")
+
+    g = p.add_argument_group("method").add_argument
+    g("--taper", choices=TAPER_MODES, default="on",
+      help="on: free per frame; freeze-x: X's value on every frame (best); off: disabled everywhere")
+    g("--bend", choices=BEND_MODES, default="full",
+      help="full: free per frame (best); single: only along each primitive's longest axis; "
+           "freeze-x: X's value; off: disabled everywhere")
+    g("--w-pose-anchor", type=float, default=0.0,
+      help="pull each primitive's pose towards its Procrustes-transferred value (best: 10)")
+    g("--intrinsics", choices=["hard", "soft", "none"], default="hard",
+      help="size and roundness after X - hard: fixed to X's; none: free (for a --shape-ref run); soft: L2-tied")
+    g("--shape-ref", default=None,
+      help="folder of a size/shape-free run (--intrinsics none) of the same sequence: start from its frame X "
+           "and fix size, roundness and taper to each primitive's average over its frames (Nyana's idea)")
+    g("--volume", choices=["edward", "nyana"], default="edward",
+      help="inside/outside points for the IoU loss - edward: unsealed fill, new seed per frame; "
+           "nyana: sealed fill (close gaps by 3 voxels, fill, shrink back), the same seed on every frame")
+    g("--w-label", type=float, default=1.0, help="weight of the point-ownership (label) loss")
+
+    g = p.add_argument_group("optimisation steps").add_argument
+    g("--iters-x", type=int, default=1000, help="refinement steps on X")
+    g("--iters-pose", type=int, default=200, help="pose-only steps per later frame")
+    g("--iters-full", type=int, default=500, help="steps on everything allowed, per later frame")
+    g("--pose-lr-mult", type=float, default=5.0, help="learning-rate multiplier for the pose-only steps")
+
+    g = p.add_argument_group("rejected experiments and baselines (kept to reproduce earlier results)").add_argument
+    g("--w-intr", type=float, default=10.0, help="weight of the --intrinsics soft tie")
+    g("--w-deform-temporal", type=float, default=0.0, help="pull taper/bend towards the previous frame's fit")
+    g("--w-deform-x", type=float, default=0.0, help="pull taper/bend towards X's fit")
+    g("--w-deform-l1", type=float, default=0.0, help="L1 penalty on the frame-to-frame change in taper/bend")
+    g("--transfer", choices=["procrustes", "none"], default="procrustes",
+      help="none: plain warm start from the previous frame, no Procrustes move")
+    g("--init-npz", default=None, help="skip the network: start X from item 0 of this PredictionHandler .npz")
+    g("--preset", choices=sorted(PRESETS), default=None,
+      help="initial: the group's first baseline (no Procrustes, no label loss, free size/shape)")
+    g("--independent", action="store_true", help="baseline: network + refinement on every frame separately")
+
+    a = p.parse_args(argv)
+    for k, v in PRESETS.get(a.preset, {}).items():
+        setattr(a, k, v)
+    return a
+
+
+# --------------------------------------------------------------- helpers ---
 
 def vol_points(a, verts, faces, t):
     """Volume points + occupancy for frame t, Edward's recipe or Nyana's (--volume)."""
     if a.volume == "nyana":
         return volume_points(verts, faces, seed=a.seed, seal=3)
     return volume_points(verts, faces, seed=a.seed + t)
-
-def parse(argv=None):
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--anime", required=True, help="path to a .anime file")
-    p.add_argument("--out", required=True)
-    p.add_argument("--ckpt", default="checkpoints/superflex", help="folder with ckpt.pt + config.yaml")
-    p.add_argument("--shape-ref", default=None,
-                   help="results folder of an earlier run with the same frame X (e.g. --intrinsics none): start from "
-                        "its frame X and fix size, roundness and taper to each primitive's average over its frames")
-    p.add_argument("--init-npz", default=None,
-                   help="skip the network: start X from item 0 of this PredictionHandler .npz")
-    p.add_argument("--ref", type=int, default=0, help="reference frame X")
-    p.add_argument("--target", type=int, default=-1, help="last frame to fit (-1 = last)")
-    p.add_argument("--stride", type=int, default=1, help="frame step between fits")
-    p.add_argument("--frames", default=None,
-                   help="explicit comma list, fitted in this order (overrides --target/--stride)")
-    p.add_argument("--up", choices=["y", "z"], default="y", help="up axis of the .anime data")
-    p.add_argument("--preset", choices=sorted(PRESETS), default=None,
-                   help="baseline preset; overrides the flags it sets")
-    p.add_argument("--independent", action="store_true",
-                   help="baseline: network + refinement on every frame separately")
-    p.add_argument("--intrinsics", choices=["hard", "soft", "none"], default="hard",
-                   help="hard: X's scale+exponents frozen on every frame; soft: L2-tied; none: free")
-    p.add_argument("--w-label", type=float, default=1.0, help="weight of point-ownership loss")
-    p.add_argument("--w-intr", type=float, default=10.0, help="weight of soft intrinsic tie")
-    # hard constraints on deformation
-    p.add_argument("--taper", choices=TAPER_MODES, default="on",
-                   help="on: free per frame; off: disabled everywhere (X too); freeze-x: X's value on every frame")
-    p.add_argument("--bend", choices=BEND_MODES, default="full",
-                   help="full: all 3 bending channels free per frame; single: only the channel along each "
-                        "primitive's longest axis; off: disabled everywhere (X too); freeze-x: X's value")
-    # soft regularisers (frames after X only)
-    p.add_argument("--w-pose-anchor", type=float, default=0.0,
-                   help="pull pose towards its Procrustes-transferred value")
-    p.add_argument("--w-deform-temporal", type=float, default=0.0,
-                   help="pull taper/bend towards the previous frame's fit")
-    p.add_argument("--w-deform-x", type=float, default=0.0,
-                   help="pull taper/bend towards X's fit")
-    p.add_argument("--w-deform-l1", type=float, default=0.0,
-                   help="L1 penalty on the change in taper/bend from the previous frame (sparse changes)")
-    p.add_argument("--iters-x", type=int, default=1000, help="refinement iterations on X")
-    p.add_argument("--iters-pose", type=int, default=200, help="pose-only iterations per frame")
-    p.add_argument("--iters-full", type=int, default=500, help="pose+deformation iterations per frame")
-    p.add_argument("--pose-lr-mult", type=float, default=5.0, help="LR multiplier for the pose stage")
-    p.add_argument("--transfer", choices=["procrustes", "none"], default="procrustes",
-                   help="'none' = plain warm start from the previous frame (for ablation)")
-    p.add_argument("--mesh-res", type=int, default=40)
-    p.add_argument("--log-every", type=int, default=0)
-    p.add_argument("--eval", action="store_true", help="run sfdt4d.metrics on the output when done")
-    p.add_argument("--eval-mesh-res", type=int, default=100)
-    p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
-    p.add_argument("--seed", type=int, default=0)
-    p.add_argument("--volume", choices=["edward", "nyana"], default="edward",
-                   help="inside/outside points for the IoU loss: edward = unsealed fill, new seed per frame; "
-                        "nyana = her sealed fill (close gaps by 3 voxels, fill, shrink back), seed 0 on every frame")
-    a = p.parse_args(argv)
-    if a.preset:
-        for k, v in PRESETS[a.preset].items():
-            setattr(a, k, v)
-    return a
 
 
 def schedule(a, n_frames):
@@ -164,112 +172,130 @@ def run_independent(a, anime, samples, norm, dev):
     return report
 
 
-def main(argv=None):
-    a = parse(argv)
-    torch.manual_seed(a.seed); np.random.seed(a.seed); random.seed(a.seed)
-    os.makedirs(a.out, exist_ok=True)
-    dev = a.device
-    t_start = time.time()
+# ------------------------------------------------------- reference frame ---
 
-    anime = read_anime(a.anime, up=a.up)
-    faces = anime.faces
-    vX = anime.frame(a.ref)
-    print(f"{a.anime}: {anime.n_frames} frames, {len(anime.verts0)} verts, ref frame {a.ref}")
+class Reference:
+    """Frame X after fitting: what every later frame is built from."""
 
-    # The same 4096 material points on every frame -> exact correspondence.
-    samples = sample_shared_surface(vX, faces, device=dev, seed=a.seed)
-    surfX = samples.points(vX, faces)
-    norm = normalization_from(surfX)  # X's frame, used for all frames
+    def __init__(self, h, pts, opt, metrics):
+        self.h, self.pts, self.metrics = h, pts, metrics
+        self.labels = surface_labels(opt)                      # which primitive owns each shared point
+        self.intrinsics = opt.raw_intrinsics()                 # size/roundness to hold or tie to
+        self.deform = {k: v.detach().clone() for k, v in opt.deform_features().items()}
+        self.exist = np.asarray(h.exist[0]).reshape(-1) > 0.5
+        self.bend_axis = bend_channel_for_longest_axis(np.asarray(h.scale[0]))
 
-    if a.independent:
-        report = run_independent(a, anime, samples, norm, dev)
-        return finish(a, report, t_start)
 
-    # constraint modes that also apply to X ("off" removes the deformation entirely)
-    x_taper = "off" if a.taper == "off" else "on"
-    x_bend = "off" if a.bend == "off" else "full"
-
-    # --- X: network prediction + normal refinement --------------------------
-    shape_avg = None
+def starting_handler(a, surfX):
+    """X's starting primitives, plus the averaged shape if --shape-ref is given (else None)."""
     if a.shape_ref:
-        # Nyana's average-shape reference: start from the reference run's own frame X (same
-        # primitive slots) and replace each primitive's size, roundness and taper with its
-        # average over every frame of that run.
+        # Nyana's average shape: start from the reference run's own frame X (same primitive
+        # slots) and replace each primitive's size, roundness and taper by its average over that run.
         from sfdt4d.metrics import frame_files
         ff = dict(frame_files(a.shape_ref))
         if a.ref not in ff:
             raise FileNotFoundError(f"{a.shape_ref} has no frame {a.ref}")
         hs = [PredictionHandler.from_npz(f) for _, f in sorted(ff.items())]
-        h0 = PredictionHandler.from_npz(ff[a.ref])
-        shape_avg = {k: np.mean([np.asarray(getattr(h, k)[0]) for h in hs], axis=0)
-                     for k in ("scale", "exponents", "tapering")}
+        avg = {k: np.mean([np.asarray(getattr(h, k)[0]) for h in hs], axis=0)
+               for k in ("scale", "exponents", "tapering")}
         print(f"shape reference: average over {len(hs)} frames of {a.shape_ref}")
-    elif a.init_npz:
-        h0 = PredictionHandler.from_npz(a.init_npz)
-    else:
-        h0 = predict(load_model(a.ckpt, dev), surfX, dev)
+        return PredictionHandler.from_npz(ff[a.ref]), avg
+    if a.init_npz:
+        return PredictionHandler.from_npz(a.init_npz), None
+    return predict(load_model(a.ckpt, a.device), surfX, a.device), None
+
+
+def fit_reference(a, anime, surfX, norm):
+    """Network guess (or --shape-ref / --init-npz) on X, then full refinement."""
+    vX = anime.frame(a.ref)
+    h0, shape_avg = starting_handler(a, surfX)
     hX = single_handler(h0, 0, surfX, f"frame_{a.ref}")
     if shape_avg is not None:
         for k, v in shape_avg.items():
             getattr(hX, k)[0] = v
-    volX, occX = vol_points(a, vX, faces, 0)
-    optX = ConsistentSQOptimization(hX, surfX, volX, occX, norm, taper_mode=x_taper, bend_mode=x_bend,
-                                    device=dev)
-    print(f"X init: {evaluate(optX)}")
-    if shape_avg is not None:
-        # re-fit frame X with the averaged shape held fixed, as later frames will be
-        optX.frozen |= set(INTRINSIC) | {"raw_tapering"}
-    run_stage(optX, POSE + DEFORM + INTRINSIC, a.iters_x, log_every=a.log_every, tag="X")
-    mX = evaluate(optX)
-    optX.update_handler()
-    labels = surface_labels(optX)
-    ref = optX.raw_intrinsics()
-    ref_deform = {k: v.detach().clone() for k, v in optX.deform_features().items()}
-    exist = np.asarray(hX.exist[0]).reshape(-1) > 0.5
-    bend_axis = bend_channel_for_longest_axis(np.asarray(hX.scale[0]))
-    print(f"X fitted: {mX} | {exist.sum()} primitives")
-    save_frame(a.out, a.ref, hX, vX, faces, a.mesh_res)
-    np.save(os.path.join(a.out, "labels.npy"), labels)
-    report = {"ref": a.ref, "n_primitives": int(exist.sum()), "intrinsics": a.intrinsics,
-              "frames": {a.ref: mX}}
+    volX, occX = vol_points(a, vX, anime.faces, 0)
+    # on X, "off" removes a deformation entirely; every other mode leaves it free
+    opt = ConsistentSQOptimization(hX, surfX, volX, occX, norm, device=a.device,
+                                   taper_mode="off" if a.taper == "off" else "on",
+                                   bend_mode="off" if a.bend == "off" else "full")
+    print(f"X init: {evaluate(opt)}")
+    if shape_avg is not None:  # keep the averaged shape fixed, as it will be on later frames
+        opt.frozen |= set(INTRINSIC) | {"raw_tapering"}
+    run_stage(opt, POSE + DEFORM + INTRINSIC, a.iters_x, log_every=a.log_every, tag="X")
+    metrics = evaluate(opt)
+    opt.update_handler()
+    X = Reference(hX, surfX, opt, metrics)
+    print(f"X fitted: {metrics} | {X.exist.sum()} primitives")
+    save_frame(a.out, a.ref, hX, vX, anime.faces, a.mesh_res)
+    np.save(os.path.join(a.out, "labels.npy"), X.labels)
+    return X
 
-    # --- every other frame, chained -----------------------------------------
-    prev_h, prev_pts = hX, surfX
-    pose_mult = {n: a.pose_lr_mult for n in POSE}
+
+# ---------------------------------------------------------- later frames ---
+
+def fit_frame(a, anime, samples, norm, X, prev_h, prev_pts, t):
+    """Carry the previous frame's primitives to frame t, then refine: pose first, then everything allowed."""
+    t0 = time.time()
+    vY = anime.frame(t)
+    ptsY = samples.points(vY, anime.faces)
+    h = single_handler(prev_h, 0, ptsY, f"frame_{t}")
+    if a.transfer == "procrustes":
+        transfer_by_procrustes(h, X.labels, prev_pts, ptsY)
+
+    volY, occY = vol_points(a, vY, anime.faces, t)
+    opt = ConsistentSQOptimization(h, ptsY, volY, occY, norm, labels=X.labels, ref_intrinsics=X.intrinsics,
+                                   intrinsics=a.intrinsics, w_label=a.w_label, w_intr=a.w_intr,
+                                   taper_mode=a.taper, bend_mode=a.bend, bend_axis=X.bend_axis,
+                                   ref_deform=X.deform, w_pose_anchor=a.w_pose_anchor,
+                                   w_deform_temporal=a.w_deform_temporal, w_deform_x=a.w_deform_x,
+                                   w_deform_l1=a.w_deform_l1, device=a.device)
+    m0 = evaluate(opt)
+    run_stage(opt, POSE, a.iters_pose, lr_mult={n: a.pose_lr_mult for n in POSE},
+              log_every=a.log_every, tag=f"{t} pose")
+    run_stage(opt, POSE + DEFORM + INTRINSIC, a.iters_full, log_every=a.log_every, tag=f"{t} full")
+    m = evaluate(opt)
+    opt.update_handler()
+
+    # how far size and roundness drifted from X (0 for --intrinsics hard)
+    ex = X.exist
+    m["max_rel_scale_diff"] = float(np.max(np.abs(h.scale[0][ex] / X.h.scale[0][ex] - 1)))
+    m["max_exponent_diff"] = float(np.max(np.abs(h.exponents[0][ex] - X.h.exponents[0][ex])))
+    m["iou_after_transfer"] = m0["iou"]
+    m["seconds"] = time.time() - t0
+    print(f"frame {t:4d}: iou {m0['iou']:.3f} -> {m['iou']:.3f}  label {m.get('label', 0):.4f}  "
+          f"scale drift {m['max_rel_scale_diff']:.2e}")
+    save_frame(a.out, t, h, vY, anime.faces, a.mesh_res)
+    return h, ptsY, m
+
+
+# ------------------------------------------------------------------ main ---
+
+def main(argv=None):
+    a = parse(argv)
+    torch.manual_seed(a.seed); np.random.seed(a.seed); random.seed(a.seed)
+    os.makedirs(a.out, exist_ok=True)
+    t_start = time.time()
+
+    anime = read_anime(a.anime, up=a.up)
+    vX = anime.frame(a.ref)
+    print(f"{a.anime}: {anime.n_frames} frames, {len(anime.verts0)} verts, ref frame {a.ref}")
+    # the same 4096 material points on every frame -> exact correspondence
+    samples = sample_shared_surface(vX, anime.faces, device=a.device, seed=a.seed)
+    surfX = samples.points(vX, anime.faces)
+    norm = normalization_from(surfX)  # X's normalisation, used for every frame
+
+    if a.independent:
+        return finish(a, run_independent(a, anime, samples, norm, a.device), t_start)
+
+    X = fit_reference(a, anime, surfX, norm)
+    report = {"ref": a.ref, "n_primitives": int(X.exist.sum()), "intrinsics": a.intrinsics,
+              "frames": {a.ref: X.metrics}}
     frames = schedule(a, anime.n_frames)
-    for t in frames:
-        t0 = time.time()
-        vY = anime.frame(t)
-        ptsY = samples.points(vY, faces)
-        h = single_handler(prev_h, 0, ptsY, f"frame_{t}")
-        if a.transfer == "procrustes":
-            transfer_by_procrustes(h, labels, prev_pts, ptsY)
+    h, pts = X.h, X.pts
+    for t in frames:  # chained: each frame starts from the previous one
+        h, pts, report["frames"][t] = fit_frame(a, anime, samples, norm, X, h, pts, t)
 
-        volY, occY = vol_points(a, vY, faces, t)
-        opt = ConsistentSQOptimization(h, ptsY, volY, occY, norm, labels=labels, ref_intrinsics=ref,
-                                       intrinsics=a.intrinsics, w_label=a.w_label, w_intr=a.w_intr,
-                                       taper_mode=a.taper, bend_mode=a.bend, bend_axis=bend_axis,
-                                       ref_deform=ref_deform, w_pose_anchor=a.w_pose_anchor,
-                                       w_deform_temporal=a.w_deform_temporal, w_deform_x=a.w_deform_x,
-                                       w_deform_l1=a.w_deform_l1, device=dev)
-        m0 = evaluate(opt)
-        run_stage(opt, POSE, a.iters_pose, lr_mult=pose_mult, log_every=a.log_every, tag=f"{t} pose")
-        run_stage(opt, POSE + DEFORM + INTRINSIC, a.iters_full, log_every=a.log_every, tag=f"{t} full")
-        m = evaluate(opt)
-        opt.update_handler()
-
-        # how far the "fundamental" parameters drifted from X (0 for --intrinsics hard)
-        m["max_rel_scale_diff"] = float(np.max(np.abs(h.scale[0][exist] / hX.scale[0][exist] - 1)))
-        m["max_exponent_diff"] = float(np.max(np.abs(h.exponents[0][exist] - hX.exponents[0][exist])))
-        m["iou_after_transfer"] = m0["iou"]
-        m["seconds"] = time.time() - t0
-        print(f"frame {t:4d}: iou {m0['iou']:.3f} -> {m['iou']:.3f}  label {m.get('label', 0):.4f}  "
-              f"scale drift {m['max_rel_scale_diff']:.2e}")
-        report["frames"][t] = m
-        save_frame(a.out, t, h, vY, faces, a.mesh_res)
-        prev_h, prev_pts = h, ptsY
-
-    save_run_meta(a, samples, norm, frames, {"bend_axis": bend_axis.tolist()})
+    save_run_meta(a, samples, norm, frames, {"bend_axis": X.bend_axis.tolist()})
     return finish(a, report, t_start)
 
 
