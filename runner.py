@@ -9,11 +9,11 @@ import time
 
 from superflex.optimization import SuperQOptimization
 from superflex.utils.predictions_handler import PredictionHandler
-from sfdt4d.metrics_old import evaluate_run
-from sfdt4d.consistent_old import (ConsistentSQOptimization, PredictionHandler, load_model, get_predictions,
+from sfdt4d.metrics import evaluate_run
+from sfdt4d.consistent import (ConsistentSQOptimization, PredictionHandler, load_model, get_predictions,
                                single_handler, run_stage, evaluate, surface_labels,
                                transfer_by_procrustes, POSE, DEFORMATION, SHAPE)
-from sfdt4d.dt4d_old import read_anime, sample_tracked_points, inside_outside_points, normalisation_from
+from sfdt4d.dt4d import read_anime, sample_tracked_points, inside_outside_points, normalisation_from
 
 # --- settings ---------------------------------------------------------------
 ANIMATION_PATH = "data/DT4D/animals/duck_fly/duck_fly.anime"

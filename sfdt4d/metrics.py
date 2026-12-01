@@ -7,8 +7,8 @@ import torch
 import trimesh
 from scipy.spatial import KDTree
 
-from sfdt4d.consistent_old import ConsistentSQOptimization, PredictionHandler, kabsch
-from sfdt4d.dt4d_old import read_anime, inside_outside_points, TrackedPoints
+from sfdt4d.consistent import ConsistentSQOptimization, PredictionHandler, kabsch
+from sfdt4d.dt4d import read_anime, inside_outside_points, TrackedPoints
 
 
 def chamfer_and_f_score(true_points, fitted_points):
