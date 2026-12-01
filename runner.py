@@ -143,6 +143,8 @@ def main(argv=None):
     #get averages
     fit_animation(anime_file, tracked_points, norm_center, free_average_output_directory, primitive_translated_to_input, shape_free=True)
 
+    torch._dynamo.reset() # Added to make second pass run in a separate process (avoids using the cache from the first pass)
+
     set_seeds(SEED)
 
     start = PredictionHandler.from_npz(os.path.join(free_average_output_directory, "frame_0000.npz"))
