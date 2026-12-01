@@ -28,10 +28,10 @@ import time
 import numpy as np
 import torch
 
-from sfdt4d.consistent import (ConsistentSQOptimization, PredictionHandler, load_model, predict,
+from sfdt4d.consistent_old import (ConsistentSQOptimization, PredictionHandler, load_model, predict,
                                single_handler, run_stage, evaluate, surface_labels,
                                transfer_by_procrustes, POSE, DEFORMATION, SHAPE)
-from sfdt4d.dt4d import read_anime, sample_tracked_points, inside_outside_points, normalisation_from
+from sfdt4d.dt4d_old import read_anime, sample_tracked_points, inside_outside_points, normalisation_from
 
 # --- settings ---------------------------------------------------------------
 ANIMATION_PATH = "data/DT4D/animals/duck_fly/duck_fly.anime"
@@ -155,7 +155,7 @@ def main():
                       shape_free=False, pose_anchor_weight=POSE_ANCHOR_WEIGHT)
 
     if EVALUATE:
-        from sfdt4d.metrics import evaluate_run
+        from sfdt4d.metrics_old import evaluate_run
         evaluate_run(OUT_FOLDER, device=DEVICE, seal_voxels=SEAL_VOXELS)
 
 
