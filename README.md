@@ -1,19 +1,24 @@
 # Consistent SuperFlex primitives on DeformingThings4D
 
-Fits **one** set of superquadrics to a whole DT4D animation. The reference frame X
-is decomposed by the SuperFlex network and refined. Every other frame Y reuses X's
-primitives: same slots, same count, and the same scale and exponents. Each frame
-only re-fits pose, tapering and bending. The network itself is unchanged.
+Fits **one** set of superquadrics to a whole DT4D animation, so the same primitives sit on the
+same body parts in every frame while still fitting each frame. The SuperFlex network is not
+retrained: it decomposes frame 0 once, and every later frame reuses those primitives.
 
 ```
-X:  network -> refine -> label each surface point with its primitive
-Y:  start from previous frame -> move each primitive rigidly with its own points (Procrustes)
-    -> pose-only stage -> pose + taper/bend stage (with label loss, intrinsics shared with X)
+pass 1:  frame 0: network -> refine -> label each tracked surface point with its primitive
+         frame t: start from frame t-1 -> move each primitive rigidly with its own points (Procrustes)
+                  -> pose-only steps -> steps on everything (size, roundness and taper free)
+average: each primitive's size, roundness and taper over all frames of pass 1
+pass 2:  the same, starting from pass 1's frame 0 with the averaged shape, which then stays fixed;
+         bending is free and a pose anchor keeps each primitive near where its own points moved
 ```
 
 DT4D gives exact correspondence for free. Topology is fixed across frames, and
-frame *t* = frame 0 vertices + `offsets[t]`. We sample 4096 surface points once on
-X as (face, barycentric) pairs and place those same material points on every frame.
+frame *t* = frame 0 vertices + `offsets[t]`. We sample 4096 surface points once on frame 0
+as (face, barycentric) pairs and place those same points of the body on every frame.
+
+The full experiment code (every option tested, including rejected ones, Nyana's scripts and
+the viewers) is on the `evelyne-regularisation` branch.
 
 ---
 
@@ -129,131 +134,87 @@ download link. Each sequence is `<object>_<action>/<object>_<action>.anime` unde
 data/DT4D/animals/bear3EP_Agression/bear3EP_Agression.anime
 ```
 
-## 5. Install this add-on
-
-Copy `sfdt4d/` and `run_dt4d.py` into the SuperFlex repo root, next to `demo_optimization.py`:
+## 5. Files
 
 ```
-superflex/
-├── run_dt4d.py
+superflex/                      (repo root)
+├── run_me.py                   # the method: settings at the top, then pass 1, average, pass 2, scoring
 ├── sfdt4d/
-│   ├── dt4d.py          # .anime reader, shared surface samples, occupancy points
-│   └── consistent.py    # optimiser subclass, label loss, Procrustes transfer
-├── superflex/ ...
+│   ├── dt4d.py                 # .anime reader, tracked surface points, inside/outside points
+│   ├── consistent.py           # optimiser subclass (label loss, fixed shape, pose anchor), Procrustes transfer
+│   └── metrics.py              # Chamfer, F-score, IoU, label stability, rotation jitter
+├── superflex/ ...              # SuperFlex itself, unchanged
 └── checkpoints/superflex/
 ```
 
-Run everything from the repo root with the venv active.
+Run everything from the repo root with the environment active.
 
-## 6. Check the up axis (once per dataset)
+## 6. Run an animation
 
-SuperFlex was trained y-up. Fit only the reference frame and look at the result:
+Set the animation and output folder at the top of `run_me.py`:
 
-```bash
-python run_dt4d.py --anime data/DT4D/animals/bear3EP_Agression/bear3EP_Agression.anime \
-    --target 0 --out results/check_up
+```python
+ANIMATION_PATH = "data/DT4D/animals/duck_fly/duck_fly.anime"
+OUT_FOLDER = "results/duck_fly"
 ```
 
-Open `results/check_up/frame_0000_mesh.ply` and `frame_0000_sq.ply` in MeshLab or
-Blender. If the animal is lying on its side, or the primitives are poor, rerun with `--up z`.
-
-## 7. Run a sequence
+then
 
 ```bash
-python run_dt4d.py \
-    --anime data/DT4D/animals/bear3EP_Agression/bear3EP_Agression.anime \
-    --out results/bear_agression \
-    --stride 2            # fit every 2nd frame, each starting from the previous fit
+python run_me.py
 ```
 
 The output folder contains:
 
 | file | contents |
 |---|---|
-| `frame_XXXX.npz` | primitives in world units (`PredictionHandler` format, load with `PredictionHandler.from_npz`) |
-| `frame_XXXX_sq.ply` | superquadric mesh, one colour per slot, **same colour = same primitive on every frame** |
-| `frame_XXXX_mesh.ply` | input mesh for that frame |
-| `labels.npy` | which primitive owns each of the 4096 shared surface points |
-| `report.json` | per frame: IoU after transfer and after fitting, label loss, scale/exponent drift from X |
+| `frame_XXXX.npz` | primitives in world units (load with `PredictionHandler.from_npz`) |
+| `labels.npy` | which primitive owns each of the 4096 tracked surface points |
+| `samples.npz`, `run_meta.json` | the tracked points and settings, so the run can be scored again |
+| `report.json` | the fitting losses per frame |
+| `metrics.json` | the scores (with `EVALUATE = True`) |
+| `shape_free/` | pass 1, which the averaged shape comes from |
 
-Import the `_sq.ply` files as a sequence in Blender to scrub through the animation.
+## 7. Settings (top of `run_me.py`)
 
-To decompose just two shapes X and Y, give the frames explicitly:
-`--ref 0 --frames 40`. To still step through the in-between frames, use
-`--ref 0 --target 40 --stride 5`; only the final fit is the one you want, but the
-intermediate fits are saved too.
-
-To process the whole dataset:
-
-```bash
-for f in data/DT4D/*/*/*.anime; do
-  n=$(basename "$f" .anime)
-  python run_dt4d.py --anime "$f" --out "results/$n" --stride 2
-done
-```
-
-## 8. Options
-
-| flag | default | meaning |
+| setting | value | meaning |
 |---|---|---|
-| `--ref` | 0 | reference frame X; it decides how many primitives there are and what each one is |
-| `--target`, `--stride` | last, 1 | fit `ref+stride, ref+2·stride, …, target`, chained |
-| `--frames` | – | explicit comma list, fitted in order, chained |
-| `--intrinsics` | `hard` | `hard`: X's scale and exponents frozen. `soft`: L2-tied with `--w-intr`. `none`: free |
-| `--w-label` | 1.0 | weight on "point *i* lies on its own primitive" |
-| `--iters-x / --iters-pose / --iters-full` | 1000 / 200 / 500 | iterations for X, the pose-only stage, and the full stage |
-| `--pose-lr-mult` | 5 | the stock pose learning rate (2e-3) is low for large motions |
-| `--transfer none` | – | ablation: plain warm start with no Procrustes (what you tried originally) |
-| `--init-npz` | – | start X from a saved prediction instead of running the network |
-| `--up` | `y` | `z` if the data is z-up |
+| `AVERAGE_SHAPE` | `True` | Nyana's average shape (pass 1 + average); `False` fixes the shape to frame 0's own fit |
+| `POSE_ANCHOR_WEIGHT` | 10 | strength of the pull towards each primitive's Procrustes-moved pose |
+| `STEPS_FRAME_0 / STEPS_POSE_ONLY / STEPS_ALL` | 1000 / 200 / 500 | refinement steps on frame 0, then per later frame |
+| `POSE_LEARNING_RATE_BOOST` | 5 | the stock pose learning rate (2e-3) is low for large motions |
+| `SEAL_VOXELS` | 3 | gap closing before the mesh is filled, for the inside/outside points (Nyana's fix) |
+| `EVALUATE` | `True` | score the result against the ground truth when done |
 
-## 9. What changed relative to stock SuperFlex
+## 8. What changed relative to stock SuperFlex
 
-Nothing in the model. The subclass `ConsistentSQOptimization` (in `sfdt4d/consistent.py`) changes the optimisation stage:
+Nothing in the model. `ConsistentSQOptimization` (in `sfdt4d/consistent.py`) changes the optimisation stage:
 
 1. **Fixed normalisation.** The stock `normalize()` re-centres and rescales each
    shape by its own extent, so a "scale" means something different on each frame.
-   Here every frame uses X's centre and scale.
-2. **Exist mask from X, pruning and reorient off.** Both of those make per-shape
-   decisions that would break slot correspondence.
-3. **Label loss.** The untruncated |SDF| of each surface point to the primitive that
-   owns it on X. Unlike the truncated SDF and sharp IoU losses, it still pulls when a
-   primitive is far away, and it stops primitives from swapping parts.
-4. **Shared intrinsics.** `raw_scale` and `raw_exponents` are copied exactly from X
-   and frozen (`hard`), or tied to X (`soft`).
-5. **Staged optimisation.** Pose first at a higher learning rate, then pose plus
-   tapering and bending (plus intrinsics if not `hard`). The best iterate is kept.
-6. **Bending export fix.** The stock `SuperQOptimization.update_handler()` writes
-   bending curvature `kb` in normalised units, without dividing by the normalisation
-   scale. ShapeNet is already roughly unit-scaled so it doesn't show there, but on DT4D
-   (arbitrary units) the exported curvature can be tens of times too large, and every
-   chained frame would start from it. The subclass fixes this; it's tested in
-   `tests/` (50× units: stock gives kb 0.883, correct value 0.016).
+   Here every frame uses frame 0's centre and scale.
+2. **Pruning and reorient off.** Both make per-frame decisions that would break the
+   correspondence between frames.
+3. **Label loss.** The untruncated distance of each tracked point to the primitive that
+   owns it on frame 0. It still pulls when a primitive is far away, and stops primitives
+   from swapping parts.
+4. **Fixed shape.** Size, roundness and taper are held fixed (to the average over pass 1);
+   only pose and bending are fitted.
+5. **Pose anchor.** A squared penalty on each primitive's position and rotation moving away
+   from where the rigid motion of its own points put it.
+6. **Staged optimisation.** Pose first at a higher learning rate, then everything that is
+   not fixed. The best step is kept. All parameters stay trainable as far as torch.compile
+   is concerned (switching them on and off between stages stops some from ever updating).
+7. **Bending export fix.** The stock `update_handler()` writes bending curvature in
+   normalised units. On DT4D (arbitrary units) the exported curvature can be tens of times
+   too large, and every chained frame would start from it. The subclass fixes this.
+8. **Inside/outside points.** The mesh is sealed (gaps closed by 3 voxels) before it is
+   filled, because many DT4D meshes are made of open pieces.
 
-## 10. Limitations and tips
+## 9. Limitations and tips
 
-* **X fixes the decomposition for the whole sequence.** If two parts touch in X (legs
-  together, arm against the body), the network may give them one primitive, and that
-  stays true on every frame. Pick a reference frame where the parts are separated
-  (`--ref`), such as a rest or T-pose.
+* **Frame 0 fixes the decomposition for the whole animation.** If two parts touch in
+  frame 0, the network may give them one primitive, and that stays true on every frame.
 * **The network was trained on ShapeNet (furniture and similar), not animals.** The
-  initial prediction on X can be rough. The X refinement (`--iters-x`) matters more
-  than usual, so raise it if X's IoU in `report.json` is low.
-* **Fast motion:** use a smaller `--stride`. Each step only needs to be small enough
-  that Procrustes plus the label loss can recover it.
-* **Occupancy** uses voxelise-and-fill (same as `demo_optimization.py`), which is
-  approximate for non-watertight DT4D meshes. If IoU looks wrong but the primitives
-  look right, this is the likely cause.
-* `torch.compile` recompiles when the trainable parameter set changes between
-  stages, so the first frame is slower.
-
-## 11. Smoke test without a GPU or DT4D
-
-```bash
-python tests/make_synthetic.py tests/arm.anime tests/init.npz   # two boxes, second swings 90°
-TORCHDYNAMO_DISABLE=1 python run_dt4d.py --anime tests/arm.anime --init-npz tests/init.npz \
-    --out tests/out --stride 3 --device cpu --iters-x 150 --iters-pose 60 --iters-full 120
-```
-
-Expected: 2 primitives, IoU about 0.95 on X and about 0.89–0.93 on frames 3, 6 and 9,
-with `scale drift 0.00e+00`.
+  initial prediction can be rough, so the frame 0 refinement matters.
+* `torch.compile` compiles on the first steps, so the first frame is slower.
