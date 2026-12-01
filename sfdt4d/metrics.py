@@ -33,7 +33,8 @@ import trimesh
 from scipy.spatial import KDTree
 
 from sfdt4d.dt4d import read_anime, sample_shared_surface, volume_points, normalization_from, SurfaceSamples
-from sfdt4d.consistent import ConsistentSQOptimization, PredictionHandler, kabsch
+from sfdt4d.consistent import PredictionHandler, kabsch
+from sfdt4d.rejected import ExperimentSQOptimization  # handles runs with taper/bending off
 
 # metric -> True if larger is better (used for "worst frame" in the summary)
 HIGHER_IS_BETTER = {"chamfer_l1": False, "f1": True, "f2": True, "normals": True, "iou": True,
@@ -76,7 +77,7 @@ def sdf_metrics(h: PredictionHandler, surf_pts, vol_pts, occ, norm, labels, devi
     """Sharp IoU, label stability and ownership residuals with the optimiser's own SDF."""
     taper_on = np.any(np.asarray(h.tapering) != 0)
     bend_on = np.any(np.asarray(h.bending) != 0)
-    opt = ConsistentSQOptimization(h, surf_pts, vol_pts, occ, norm, device=device,
+    opt = ExperimentSQOptimization(h, surf_pts, vol_pts, occ, norm, device=device,
                                    taper_mode="on" if taper_on else "off",
                                    bend_mode="full" if bend_on else "off")
     sdf = opt.sdf_batch(opt.points.transpose(1, 2).contiguous())[0]  # (N, M)
@@ -134,7 +135,7 @@ def labels_from_frame(h: PredictionHandler, surf_pts, vol_pts, occ, norm, device
     (other methods), so stability and jitter are defined the same way for every run."""
     taper_on = np.any(np.asarray(h.tapering) != 0)
     bend_on = np.any(np.asarray(h.bending) != 0)
-    opt = ConsistentSQOptimization(h, surf_pts, vol_pts, occ, norm, device=device,
+    opt = ExperimentSQOptimization(h, surf_pts, vol_pts, occ, norm, device=device,
                                    taper_mode="on" if taper_on else "off",
                                    bend_mode="full" if bend_on else "off")
     s = opt.surface_sdfs()[0]

@@ -34,8 +34,7 @@ import torch
 from run_dt4d import save_frame
 from sfdt4d.consistent import (ConsistentSQOptimization, PredictionHandler, load_model, predict,
                                single_handler, run_stage, evaluate, surface_labels,
-                               transfer_by_procrustes, bend_channel_for_longest_axis,
-                               POSE, DEFORM, INTRINSIC)
+                               transfer_by_procrustes, POSE, DEFORM, INTRINSIC)
 from sfdt4d.dt4d import read_anime, sample_shared_surface, volume_points, normalization_from
 from sfdt4d.metrics import frame_files
 
@@ -75,16 +74,13 @@ def fit_sequence(a, anime, samples, norm, out, h0, shape_free, shape_avg=None, w
         for k, v in shape_avg.items():
             getattr(h0, k)[0] = v
     vol, occ = inside_outside(v0, faces, a.seed)
-    opt = ConsistentSQOptimization(h0, pts0, vol, occ, norm, taper_mode="on", bend_mode="full", device=a.device)
-    if shape_avg is not None:  # the averaged shape stays fixed, as on later frames
-        opt.frozen |= set(INTRINSIC) | {"raw_tapering"}
+    # with the averaged shape, it stays fixed here too, as on later frames
+    opt = ConsistentSQOptimization(h0, pts0, vol, occ, norm, fix_shape=shape_avg is not None, device=a.device)
     run_stage(opt, POSE + DEFORM + INTRINSIC, ITERS_X, tag="frame 0")
     report = {0: evaluate(opt)}
     opt.update_handler()
     labels = surface_labels(opt)                 # which primitive owns each tracked point
     fixed_shape = opt.raw_intrinsics()           # size and roundness held on later frames
-    frame0_deform = {k: v.detach().clone() for k, v in opt.deform_features().items()}
-    bend_axis = bend_channel_for_longest_axis(np.asarray(h0.scale[0]))
     save_frame(out, 0, h0, v0, faces, a.mesh_res)
     np.save(os.path.join(out, "labels.npy"), labels)
     print(f"frame 0: iou {report[0]['iou']:.3f}, {int((np.asarray(h0.exist[0]) > 0.5).sum())} primitives")
@@ -100,13 +96,9 @@ def fit_sequence(a, anime, samples, norm, out, h0, shape_free, shape_avg=None, w
         h = single_handler(h, 0, pts_t, f"frame_{t}")
         transfer_by_procrustes(h, labels, pts, pts_t)   # move each primitive with its own points
         vol, occ = inside_outside(v, faces, a.seed)
-        opt = ConsistentSQOptimization(
-            h, pts_t, vol, occ, norm, labels=labels, ref_intrinsics=fixed_shape, bend_axis=bend_axis,
-            ref_deform=frame0_deform, device=a.device,
-            intrinsics="none" if shape_free else "hard",
-            taper_mode="on" if shape_free else "freeze-x",
-            bend_mode="full",
-            w_pose_anchor=w_pose_anchor)
+        opt = ConsistentSQOptimization(h, pts_t, vol, occ, norm, labels=labels, device=a.device,
+                                       fix_shape=not shape_free, shape=None if shape_free else fixed_shape,
+                                       w_pose_anchor=w_pose_anchor)
         run_stage(opt, POSE, ITERS_POSE, lr_mult={n: POSE_LR_MULT for n in POSE}, tag=f"{t} pose")
         run_stage(opt, POSE + DEFORM + INTRINSIC, ITERS_FULL, tag=f"{t} full")
         report[t] = evaluate(opt)

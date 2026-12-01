@@ -7,8 +7,8 @@ correspondence (same SurfaceSamples evaluated on both):
   2. surface_labels(): which primitive owns each surface point of X
   3. transfer_by_procrustes(): move each primitive rigidly with its own points X -> Y
   4. ConsistentSQOptimization on Y, started from the transferred primitives,
-     with X's exist mask, X's normalisation, a label loss, and scale/exponents
-     shared with X (hard) or tied to X (soft).
+     with X's exist mask, X's normalisation, a label loss, size/roundness/taper
+     fixed, and a pose anchor.
 
 The network is never run on Y, so Y has exactly X's primitives by construction.
 """
@@ -66,104 +66,53 @@ def single_handler(src: PredictionHandler, idx: int, pc: np.ndarray, name: str) 
 
 # ----------------------------------------------------------- optimisation ---
 
-TAPER_MODES = ("on", "off", "freeze-x")
-BEND_MODES = ("full", "single", "off", "freeze-x")
-# bending channels are ordered (z, x, y); channel c bends the primitive along that local axis
-AXIS_TO_BEND_CHANNEL = {0: 1, 1: 2, 2: 0}
-
-
-def bend_channel_for_longest_axis(scale: np.ndarray) -> np.ndarray:
-    """(N, 3) world scales -> (N,) bending channel that bends each primitive along its longest axis."""
-    return np.array([AXIS_TO_BEND_CHANNEL[int(a)] for a in np.argmax(scale, axis=-1)], dtype=np.int64)
-
-
 class ConsistentSQOptimization(SuperQOptimization):
-    """SuperQOptimization for one shape, with:
-      * a fixed normalisation frame (X's), so scales mean the same thing on every frame
-      * an optional label loss: surface point i should lie on primitive labels[i]
-      * shared intrinsics: 'hard' (copy X's scale/exponents and freeze them),
-        'soft' (L2 pull towards X's raw values) or 'none'
-      * hard constraints on tapering/bending (taper_mode, bend_mode):
-          off      - deformation disabled in the SDF and exported as zero
-          freeze-x - kept at the value carried over from the previous frame (i.e. X's)
-          single   - (bending only) just the channel along bend_axis[k] is optimised
-      * soft regularisers, all measured from values fixed at construction:
-          w_pose_anchor      - pose stays near its initial (Procrustes-transferred) value
-          w_deform_temporal  - taper/bend stay near their initial (= previous frame's) value
-          w_deform_x         - taper/bend stay near X's values (ref_deform)
-          w_deform_l1        - L1 (lasso-style) on the change in taper/bend from the previous
-                               frame: most primitives keep their deformation, a few may change a lot
-      * a fix for update_handler(), which does not denormalise bending curvature
-    Pruning and reorient are always off: both make per-shape decisions that
-    would break the slot correspondence.
+    """SuperFlex's optimiser for one frame, changed so every frame keeps the same primitives.
+
+      * normalisation fixed to frame X's, so a size means the same thing on every frame
+      * label loss: each tracked surface point should lie on the primitive that owned it on X
+      * fix_shape: size, roundness and taper are held fixed (to `shape` if given, else to the
+        values the primitives arrive with); only pose and bending are fitted
+      * pose anchor: each primitive's position and rotation stay near where its own points
+        moved it (the Procrustes-transferred pose this frame starts from)
+      * update_handler() also converts bending back to world units (SuperFlex forgets to)
+    Pruning and reorient are always off: both make per-frame decisions that would break
+    the slot correspondence.
+
+    The options of the rejected experiments are in sfdt4d/rejected.py (ExperimentSQOptimization).
     """
 
     def __init__(self, handler: PredictionHandler, surf_pts: np.ndarray, vol_pts: np.ndarray,
-                 occ: np.ndarray, norm, labels: np.ndarray = None, ref_intrinsics: dict = None,
-                 intrinsics: str = "none", w_label: float = 1.0, w_intr: float = 10.0,
-                 taper_mode: str = "on", bend_mode: str = "full", bend_axis: np.ndarray = None,
-                 ref_deform: dict = None, w_pose_anchor: float = 0.0, w_deform_temporal: float = 0.0,
-                 w_deform_x: float = 0.0, w_deform_l1: float = 0.0, device: str = "cuda"):
+                 occ: np.ndarray, norm, labels: np.ndarray = None, w_label: float = 1.0,
+                 fix_shape: bool = False, shape: dict = None, w_pose_anchor: float = 0.0,
+                 device: str = "cuda"):
         assert surf_pts.shape == (4096, 3) and vol_pts.shape == (100_000, 3), \
             "SuperQOptimization hard-codes 100k volume + 4096 surface points"
-        assert intrinsics in ("hard", "soft", "none")
-        assert taper_mode in TAPER_MODES and bend_mode in BEND_MODES
-        if intrinsics != "none":
-            assert ref_intrinsics is not None, "hard/soft sharing needs X's raw intrinsics"
-        if bend_mode == "single":
-            assert bend_axis is not None, "bend_mode='single' needs bend_axis (one channel per slot)"
-        if w_deform_x > 0:
-            assert ref_deform is not None, "w_deform_x needs X's deformation (ref_deform)"
-        # Must exist before the parent constructor calls self.normalize().
-        object.__setattr__(self, "_fixed_norm", norm)
-
-        cfg = SimpleNamespace(tapering=taper_mode != "off", bending=bend_mode != "off",
-                              reorient=False, pruning=False, w_sdf=1.0, w_bbox=1.0, w_overlap=1.0)
+        object.__setattr__(self, "_fixed_norm", norm)  # needed by normalize(), which the parent calls
         f = lambda a, dt=torch.float32: [torch.as_tensor(a, dtype=dt, device=device)]
-        super().__init__(handler, indices=[0], device=device, cfg=cfg,
+        super().__init__(handler, indices=[0], device=device, cfg=self._superflex_cfg(),
                          external_data={"points": f(surf_pts), "points_iou": f(vol_pts),
                                         "occupancies": f(occ, torch.bool)})
 
-        self.intrinsics, self.w_label, self.w_intr = intrinsics, w_label, w_intr
+        self.w_label = w_label
         self.labels = None if labels is None else torch.as_tensor(labels, dtype=torch.long, device=device)
-        self.ref = None
-        if ref_intrinsics is not None:
-            self.ref = {k: v.detach().to(device).clone() for k, v in ref_intrinsics.items()}
-            if intrinsics == "hard":  # exactly X's values, not a float round trip
-                with torch.no_grad():
-                    self.raw_scale.copy_(self.ref["raw_scale"])
-                    self.raw_exponents.copy_(self.ref["raw_exponents"])
 
-        # --- hard constraints: parameters run_stage must never train ---------
-        self.taper_mode, self.bend_mode = taper_mode, bend_mode
-        self.frozen = set()
-        if intrinsics == "hard":
-            self.frozen |= set(INTRINSIC)
-        if taper_mode in ("off", "freeze-x"):
-            self.frozen.add("raw_tapering")
-        if bend_mode in ("off", "freeze-x"):
-            self.frozen.add("raw_bending")
-        self.bend_grad_mask = None
-        if bend_mode == "single":
-            # raw_bending = [k_z, k_x, k_y, sin a_z, cos a_z, sin a_x, cos a_x, sin a_y, cos a_y]
-            ch = torch.as_tensor(bend_axis, dtype=torch.long, device=device).view(1, -1)  # (1, N)
-            m = torch.zeros_like(self.raw_bending)
-            m.scatter_(-1, ch.unsqueeze(-1), 1.0)
-            m.scatter_(-1, (3 + 2 * ch).unsqueeze(-1), 1.0)
-            m.scatter_(-1, (4 + 2 * ch).unsqueeze(-1), 1.0)
-            # Applied to raw_bending.grad after every backward() in run_stage (a tensor hook
-            # can receive None under torch.compile). Adam with an always-zero gradient makes
-            # no update, so masked entries stay put.
-            self.bend_grad_mask = m
+        if shape is not None:  # exactly these raw values, not a round trip through world units
+            with torch.no_grad():
+                self.raw_scale.copy_(shape["raw_scale"].to(device))
+                self.raw_exponents.copy_(shape["raw_exponents"].to(device))
+        self.frozen = self._frozen_parameters(fix_shape)  # run_stage never trains these
 
-        # --- anchors for the soft regularisers (values at construction) ------
-        self.w_pose_anchor, self.w_deform_temporal, self.w_deform_x = w_pose_anchor, w_deform_temporal, w_deform_x
-        self.w_deform_l1 = w_deform_l1
+        self.w_pose_anchor = w_pose_anchor
         with torch.no_grad():
             self.pose0 = (self.translation.detach().clone(), self.rotation().detach().clone())
-            self.deform0 = {k: v.detach().clone() for k, v in self.deform_features().items()}
-        self.deform_ref = None if ref_deform is None else {k: v.detach().to(device).clone()
-                                                            for k, v in ref_deform.items()}
+
+    def _superflex_cfg(self):
+        return SimpleNamespace(tapering=True, bending=True, reorient=False, pruning=False,
+                               w_sdf=1.0, w_bbox=1.0, w_overlap=1.0)
+
+    def _frozen_parameters(self, fix_shape: bool) -> set:
+        return set(INTRINSIC) | {"raw_tapering"} if fix_shape else set()
 
     # parent version renormalises every shape by its own centroid/extent
     def normalize(self):
@@ -180,6 +129,7 @@ class ConsistentSQOptimization(SuperQOptimization):
         return t, s
 
     def raw_intrinsics(self) -> dict:
+        """Size and roundness, to hold fixed on later frames (the `shape` argument)."""
         return {"raw_scale": self.raw_scale.detach().clone(),
                 "raw_exponents": self.raw_exponents.detach().clone()}
 
@@ -187,51 +137,29 @@ class ConsistentSQOptimization(SuperQOptimization):
         surf = self.points[:, self.M_points_iou:].transpose(1, 2).contiguous()
         return self.sdf_batch(surf)  # (B, N, 4096)
 
-    def deform_features(self) -> dict:
-        """Tapering and bending in a form that is safe to compare between shapes:
-        taper (B,N,2) in (-1,1); bend (B,N,3,2) = curvature fraction * (cos a, sin a),
-        so the bending angle stops mattering as the curvature goes to zero."""
-        k = torch.sigmoid(self.raw_bending[..., :3])
-        a = self.raw_bending[..., 3:].view(*self.raw_bending.shape[:-1], 3, 2)
-        a = a / a.norm(dim=-1, keepdim=True).clamp(min=1e-8)  # (sin, cos)
-        return {"taper": self.tapering(), "bend": k.unsqueeze(-1) * a}
-
     def _per_slot_mean(self, d: torch.Tensor) -> torch.Tensor:
         """d (B, N) -> mean over existing slots, (B,)."""
         m = self.exist_mask.float()
         return (d * m).sum(1) / m.sum(1).clamp(min=1)
 
-    def _deform_distance(self, ref: dict, p: int = 2) -> torch.Tensor:
-        """Mean over existing slots of sum |cur - ref|^p (p=2: ridge-style, p=1: lasso-style)."""
-        cur = self.deform_features()
-        f = (lambda x: x ** 2) if p == 2 else torch.abs
-        d = torch.zeros_like(self.exist_mask, dtype=torch.float32)
-        if self.enable_tapering:
-            d = d + f(cur["taper"] - ref["taper"]).sum(-1)
-        if self.enable_bending:
-            d = d + f(cur["bend"] - ref["bend"]).sum((-1, -2))
-        return self._per_slot_mean(d)
-
     def compute_losses(self, forward_out):
-        loss, logs = super().compute_losses(forward_out)
+        loss, logs = super().compute_losses(forward_out)  # SuperFlex: IoU, surface SDF, bbox, overlap
+        loss = self._add_pose_anchor(loss, logs)
+        loss = self._add_label_loss(loss, logs)
+        return loss, logs
+
+    def _add_pose_anchor(self, loss, logs):
+        """Squared distance of each primitive's position and rotation from its starting pose."""
         if self.w_pose_anchor > 0:
             t0, R0 = self.pose0
             d = ((self.translation - t0) ** 2).sum(-1) + ((self.rotation() - R0) ** 2).sum((-1, -2))
             l_pose = self._per_slot_mean(d)
             loss = loss + self.w_pose_anchor * l_pose
             logs["pose_anchor"] = l_pose
-        if self.w_deform_temporal > 0:
-            l_dt = self._deform_distance(self.deform0)
-            loss = loss + self.w_deform_temporal * l_dt
-            logs["deform_temporal"] = l_dt
-        if self.w_deform_x > 0:
-            l_dx = self._deform_distance(self.deform_ref)
-            loss = loss + self.w_deform_x * l_dx
-            logs["deform_x"] = l_dx
-        if self.w_deform_l1 > 0:
-            l_l1 = self._deform_distance(self.deform0, p=1)
-            loss = loss + self.w_deform_l1 * l_l1
-            logs["deform_l1"] = l_l1
+        return loss
+
+    def _add_label_loss(self, loss, logs):
+        """Mean distance of each tracked point from the surface of its own primitive."""
         if self.labels is not None and self.w_label > 0:
             sdf = self.surface_sdfs()
             own = sdf.gather(1, self.labels.view(1, 1, -1).expand(sdf.shape[0], 1, -1)).squeeze(1)
@@ -239,14 +167,7 @@ class ConsistentSQOptimization(SuperQOptimization):
             l_label = own.abs().mean(dim=1)
             loss = loss + self.w_label * l_label
             logs["label"] = l_label
-        if self.intrinsics == "soft":
-            m = self.exist_mask.unsqueeze(-1).float()
-            d = ((self.raw_scale - self.ref["raw_scale"]) ** 2 * m).sum((1, 2)) + \
-                ((self.raw_exponents - self.ref["raw_exponents"]) ** 2 * m).sum((1, 2))
-            l_intr = d / m.sum((1, 2)).clamp(min=1)
-            loss = loss + self.w_intr * l_intr
-            logs["intr"] = l_intr
-        return loss, logs
+        return loss
 
     def update_handler(self, denormalize=True, compute_meshes=False):
         """Write fitted params back in world units (bending kb divided by the scale,
@@ -260,7 +181,7 @@ class ConsistentSQOptimization(SuperQOptimization):
         h.translation[idx][mask] = g(self.translation) * ns + nt
         h.exponents[idx][mask] = g(self.exponents())
         h.rotation[idx][mask] = g(self.rotation())
-        # a disabled deformation is ignored by the SDF, so export it as exactly zero
+        # a disabled deformation (rejected experiments only) is ignored by the SDF, so export it as zero
         h.tapering[idx][mask] = g(self.tapering()) if self.enable_tapering else 0.0
         kb, alpha = self.bending()
         h.bending[idx][mask] = (g(torch.stack([kb / ns, alpha], dim=-1).flatten(start_dim=2))
@@ -304,7 +225,7 @@ def run_stage(opt: ConsistentSQOptimization, trainable, iters: int, lr_mult: dic
             print(f"[{tag}] nan loss at iter {it}, stopping stage")
             break
         loss.backward()
-        mask = getattr(opt, "bend_grad_mask", None)
+        mask = getattr(opt, "bend_grad_mask", None)   # rejected bend_mode="single" only (rejected.py)
         if mask is not None and opt.raw_bending.grad is not None:
             opt.raw_bending.grad.mul_(mask)
         adam.step()

@@ -27,10 +27,10 @@ import torch
 import trimesh
 
 from sfdt4d.dt4d import read_anime, sample_shared_surface, volume_points, normalization_from
-from sfdt4d.consistent import (ConsistentSQOptimization, PredictionHandler, load_model, predict,
-                               single_handler, run_stage, evaluate, surface_labels,
-                               transfer_by_procrustes, bend_channel_for_longest_axis,
-                               POSE, DEFORM, INTRINSIC, TAPER_MODES, BEND_MODES)
+from sfdt4d.consistent import (PredictionHandler, load_model, predict, single_handler, run_stage,
+                               evaluate, surface_labels, transfer_by_procrustes, POSE, DEFORM, INTRINSIC)
+from sfdt4d.rejected import (ExperimentSQOptimization, TAPER_MODES, BEND_MODES,
+                             bend_channel_for_longest_axis)
 
 PRESETS = {
     # what the group ran first: chained warm start only
@@ -157,7 +157,7 @@ def run_independent(a, anime, samples, norm, dev):
         vol, occ = vol_points(a, v, faces, t)
         # each frame gets its own normalisation, as stock SuperFlex would
         # per-frame constraints (single/freeze-x) need a reference, so only on/off apply here
-        opt = ConsistentSQOptimization(h, pts, vol, occ, normalization_from(pts), device=dev,
+        opt = ExperimentSQOptimization(h, pts, vol, occ, normalization_from(pts), device=dev,
                                        taper_mode="off" if a.taper == "off" else "on",
                                        bend_mode="off" if a.bend == "off" else "full")
         run_stage(opt, POSE + DEFORM + INTRINSIC, a.iters_x, log_every=a.log_every, tag=f"{t} indep")
@@ -215,7 +215,7 @@ def fit_reference(a, anime, surfX, norm):
             getattr(hX, k)[0] = v
     volX, occX = vol_points(a, vX, anime.faces, 0)
     # on X, "off" removes a deformation entirely; every other mode leaves it free
-    opt = ConsistentSQOptimization(hX, surfX, volX, occX, norm, device=a.device,
+    opt = ExperimentSQOptimization(hX, surfX, volX, occX, norm, device=a.device,
                                    taper_mode="off" if a.taper == "off" else "on",
                                    bend_mode="off" if a.bend == "off" else "full")
     print(f"X init: {evaluate(opt)}")
@@ -243,7 +243,7 @@ def fit_frame(a, anime, samples, norm, X, prev_h, prev_pts, t):
         transfer_by_procrustes(h, X.labels, prev_pts, ptsY)
 
     volY, occY = vol_points(a, vY, anime.faces, t)
-    opt = ConsistentSQOptimization(h, ptsY, volY, occY, norm, labels=X.labels, ref_intrinsics=X.intrinsics,
+    opt = ExperimentSQOptimization(h, ptsY, volY, occY, norm, labels=X.labels, ref_intrinsics=X.intrinsics,
                                    intrinsics=a.intrinsics, w_label=a.w_label, w_intr=a.w_intr,
                                    taper_mode=a.taper, bend_mode=a.bend, bend_axis=X.bend_axis,
                                    ref_deform=X.deform, w_pose_anchor=a.w_pose_anchor,
