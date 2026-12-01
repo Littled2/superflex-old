@@ -107,8 +107,7 @@ def fit_animation(animation, tracked_points, normalisation, out_folder, start_ha
         previous_points = surface_points
 
     #saving files
-    np.savez(os.path.join(out_folder, "samples.npz"), face_idx=tracked_points.face_idx, bary=tracked_points.coordinates)
-    
+    np.savez(os.path.join(out_folder, "samples.npz"), face_idx=tracked_points.face_idx, bary=tracked_points.bary)    
     metadata = {
         "script": "run_me.py", "anime": os.path.abspath(ANIMATION_PATH),
         "seed": SEED,
